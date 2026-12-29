@@ -1,0 +1,13 @@
+{
+  "name": "rimap-backend",
+  "version": "1.0.0",
+  "description": "RIMAP Condition Monitoring Backend API (Node.js / Express + ArangoDB)",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node test.js"
+  },
+  "dependencies": {
+    "express": "^4.21.1"
+  }
+}
