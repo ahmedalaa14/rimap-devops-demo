@@ -1,0 +1,231 @@
+name: RIMAP DevOps CI/CD Pipeline
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lint-and-validate:
+    name: Lint Scripts & Validate Configs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run ShellCheck on all operational scripts
+        run: |
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y shellcheck
+          fi
+          shellcheck scripts/*.sh scripts/macos/*.sh
+
+      - name: Validate .env.example and gateway simulator syntax
+        run: |
+          bash -c 'set -euo pipefail; set -a; source .env.example; [ -n "${SITE_ID:-}" ] && [ -n "${ARANGO_DB:-}" ]'
+          python3 -m py_compile gateway-simulator/simulator.py
+
+      - name: Validate Docker Compose configurations
+        run: |
+          cp .env.example .env
+          docker compose config -q
+          docker compose -f docker-compose.yml -f docker-compose.monitoring.yml config -q
+          docker compose --profile tunnel config -q
+
+      - name: Validate Prometheus config and alert rules
+        run: |
+          docker run --rm --entrypoint promtool \
+            -v "$PWD/monitoring:/etc/prometheus:ro" \
+            prom/prometheus:v2.55.1 \
+            check config /etc/prometheus/prometheus.yml
+
+  test-backend:
+    name: Backend Unit & API Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install dependencies and run backend tests
+        working-directory: backend
+        run: |
+          npm install
+          npm test
+
+  build-images:
+    name: Build Container Images
+    needs: [lint-and-validate, test-backend]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build backend, frontend, and gateway-simulator images
+        run: |
+          docker build -t "rimap-backend:${GITHUB_SHA::7}" ./backend
+          docker build -t "rimap-frontend:${GITHUB_SHA::7}" ./frontend
+          docker build -t "rimap-gateway-sim:${GITHUB_SHA::7}" ./gateway-simulator
+
+  integration-smoke-test:
+    name: E2E Stack, Health, DR & Rollback Test
+    needs: [lint-and-validate, test-backend]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Provision full stack via install-site.sh
+        run: ./scripts/install-site.sh
+
+      - name: Verify Nginx config, HTTP/HTTPS endpoints, telemetry & metrics
+        run: |
+          docker exec rimap-nginx nginx -t
+
+          echo "Checking HTTP & HTTPS health endpoints..."
+          curl -fsS http://localhost:8080/health | grep -q '"database":"connected"'
+          curl -fsSk https://localhost:8443/health | grep -q '"database":"connected"'
+
+          echo "Checking frontend dashboard via Nginx..."
+          curl -fsS http://localhost:8080/ | grep -q 'RIMAP Edge Monitor'
+
+          echo "Waiting for gateway-simulator to ingest live telemetry..."
+          INGESTED=false
+          for attempt in $(seq 1 15); do
+            STATUS_JSON=$(curl -fsS http://localhost:8080/api/site-status)
+            if printf '%s' "$STATUS_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d.get("status")=="Healthy" and d.get("measurementsIngested",0)>=1 else 1)'; then
+              echo "Telemetry verified Healthy: $STATUS_JSON"
+              INGESTED=true
+              break
+            fi
+            echo "  Waiting for first telemetry batch (${attempt}/15)..."
+            sleep 2
+          done
+          [ "$INGESTED" = true ]
+
+          echo "Checking /api/measurements and Prometheus /metrics..."
+          curl -fsS http://localhost:8080/api/measurements | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d.get("count",0)>=1, d'
+          curl -fsS http://localhost:8080/metrics | grep -q 'rimap_measurements_total'
+
+      - name: Run daily health report script
+        run: |
+          REPORT_OUTPUT=$(./scripts/daily-health-report.sh)
+          echo "$REPORT_OUTPUT"
+          if printf '%s' "$REPORT_OUTPUT" | grep -q "Status:    Critical"; then
+            echo "ERROR: Daily health report reported Critical status!" >&2
+            exit 1
+          fi
+
+      - name: Run ArangoDB backup and isolated restore drill
+        run: |
+          ./scripts/backup-arangodb.sh --skip-heartbeat
+          ./scripts/restore-drill.sh
+          tail -n 5 docs/restore-drill-log.md
+
+      - name: Verify controlled release rollout and rollback
+        run: |
+          ./scripts/deploy-release.sh v1.0.1
+          grep -q '^BACKEND_TAG=v1.0.1$' .env
+          ./scripts/rollback.sh
+          grep -q '^BACKEND_TAG=v1.0.0$' .env
+
+      - name: Dump container logs on failure
+        if: failure()
+        run: |
+          docker compose ps -a
+          docker compose logs --tail 100
+
+      - name: Tear down test stack
+        if: always()
+        run: docker compose down -v
+
+  publish-ghcr:
+    name: CD — Publish Images to GHCR & Release Bundle
+    needs: [build-images, integration-smoke-test]
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry (GHCR)
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute image tags
+        id: meta
+        run: |
+          OWNER_LC=$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')
+          SHORT_SHA="${GITHUB_SHA::7}"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VERSION_TAG="${GITHUB_REF_NAME}"
+          else
+            VERSION_TAG="sha-${SHORT_SHA}"
+          fi
+          echo "owner=${OWNER_LC}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION_TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push rimap-backend to GHCR
+        uses: docker/build-push-action@v6
+        with:
+          context: ./backend
+          push: true
+          tags: |
+            ghcr.io/${{ steps.meta.outputs.owner }}/rimap-backend:latest
+            ghcr.io/${{ steps.meta.outputs.owner }}/rimap-backend:${{ steps.meta.outputs.version }}
+
+      - name: Build and push rimap-frontend to GHCR
+        uses: docker/build-push-action@v6
+        with:
+          context: ./frontend
+          push: true
+          tags: |
+            ghcr.io/${{ steps.meta.outputs.owner }}/rimap-frontend:latest
+            ghcr.io/${{ steps.meta.outputs.owner }}/rimap-frontend:${{ steps.meta.outputs.version }}
+
+      - name: Build and push rimap-gateway-sim to GHCR
+        uses: docker/build-push-action@v6
+        with:
+          context: ./gateway-simulator
+          push: true
+          tags: |
+            ghcr.io/${{ steps.meta.outputs.owner }}/rimap-gateway-sim:latest
+            ghcr.io/${{ steps.meta.outputs.owner }}/rimap-gateway-sim:${{ steps.meta.outputs.version }}
+
+      - name: Package verified release deployment bundle
+        run: |
+          BUNDLE="rimap-release-${{ steps.meta.outputs.version }}.tar.gz"
+          tar -czf "$BUNDLE" \
+            docker-compose.yml \
+            docker-compose.monitoring.yml \
+            .env.example \
+            nginx \
+            monitoring \
+            scripts \
+            docs \
+            README.md
+          sha256sum "$BUNDLE" > "${BUNDLE}.sha256"
+          echo "BUNDLE_NAME=${BUNDLE}" >> "$GITHUB_ENV"
+
+      - name: Upload release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rimap-release-${{ steps.meta.outputs.version }}
+          path: |
+            ${{ env.BUNDLE_NAME }}
+            ${{ env.BUNDLE_NAME }}.sha256
+          retention-days: 30
