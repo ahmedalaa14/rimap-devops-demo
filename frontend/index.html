@@ -1,0 +1,107 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>RIMAP — Plant Condition Monitoring</title>
+  <style>
+    :root { --bg: #0f172a; --card: #1e293b; --text: #f8fafc; --muted: #94a3b8; --ok: #22c55e; --warn: #f59e0b; --crit: #ef4444; }
+    body { font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); margin: 0; padding: 24px; }
+    header { display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #334155; padding-bottom: 16px; margin-bottom: 24px; }
+    .badge { padding: 6px 14px; border-radius: 999px; font-weight: 700; font-size: 0.9rem; }
+    .Healthy { background: #14532d; color: #86efac; }
+    .Needs { background: #78350f; color: #fde68a; }
+    .Critical { background: #7f1d1d; color: #fca5a5; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 16px; margin-bottom: 24px; }
+    .card { background: var(--card); border-radius: 10px; padding: 18px; border: 1px solid #334155; }
+    .label { color: var(--muted); font-size: 0.85rem; margin-bottom: 6px; }
+    .value { font-size: 1.6rem; font-weight: 700; }
+    table { width: 100%; border-collapse: collapse; background: var(--card); border-radius: 10px; overflow: hidden; }
+    th, td { text-align: left; padding: 12px 14px; border-bottom: 1px solid #334155; font-size: 0.9rem; }
+    th { color: var(--muted); background: #162032; }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1 style="margin:0;">RIMAP Edge Monitor</h1>
+      <div id="siteName" style="color:var(--muted); margin-top:4px;">Loading site info...</div>
+    </div>
+    <span id="statusBadge" class="badge Needs">Checking...</span>
+  </header>
+
+  <div class="grid">
+    <div class="card"><div class="label">Site ID</div><div id="siteId" class="value">—</div></div>
+    <div class="card"><div class="label">Active Gateways</div><div id="gatewayCount" class="value">0</div></div>
+    <div class="card"><div class="label">Measurements Ingested</div><div id="measurementCount" class="value">0</div></div>
+    <div class="card"><div class="label">Status Reason</div><div id="statusReason" style="font-size:1rem; font-weight:600; margin-top:6px;">—</div></div>
+  </div>
+
+  <h2>Latest Plant Sensor Telemetry</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>Timestamp (UTC)</th>
+        <th>Gateway ID</th>
+        <th>Asset</th>
+        <th>Vibration (mm/s)</th>
+        <th>Temperature (°C)</th>
+        <th>RPM</th>
+      </tr>
+    </thead>
+    <tbody id="telemetryRows">
+      <tr><td colspan="6" style="color:var(--muted);">Waiting for telemetry...</td></tr>
+    </tbody>
+  </table>
+
+  <script>
+    function escapeHtml(value) {
+      return String(value ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
+    async function refresh() {
+      try {
+        const [statusRes, measRes] = await Promise.all([
+          fetch('/api/site-status'),
+          fetch('/api/measurements')
+        ]);
+        const status = await statusRes.json();
+        const meas = await measRes.json();
+
+        document.getElementById('siteName').textContent = status.siteName || 'Plant Site';
+        document.getElementById('siteId').textContent = status.siteId || '—';
+        document.getElementById('gatewayCount').textContent = (status.gateways || []).length;
+        document.getElementById('measurementCount').textContent = status.measurementsIngested ?? 0;
+        document.getElementById('statusReason').textContent = status.reason || '—';
+
+        const badge = document.getElementById('statusBadge');
+        badge.textContent = status.status || 'Unknown';
+        badge.className = 'badge ' + (status.status || 'Needs').split(' ')[0];
+
+        const rows = (meas.items || []).map(m => `
+          <tr>
+            <td>${escapeHtml(m.timestamp)}</td>
+            <td>${escapeHtml(m.gatewayId)}</td>
+            <td>${escapeHtml(m.asset)}</td>
+            <td>${Number(m.vibrationMmS).toFixed(2)}</td>
+            <td>${Number(m.temperatureC).toFixed(1)}</td>
+            <td>${escapeHtml(m.rpm)}</td>
+          </tr>
+        `).join('');
+        document.getElementById('telemetryRows').innerHTML = rows || '<tr><td colspan="6">No measurements stored yet.</td></tr>';
+      } catch (e) {
+        document.getElementById('statusBadge').textContent = 'Critical';
+        document.getElementById('statusBadge').className = 'badge Critical';
+        document.getElementById('statusReason').textContent = 'API unreachable';
+      }
+    }
+    refresh();
+    setInterval(refresh, 5000);
+  </script>
+</body>
+</html>
