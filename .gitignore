@@ -1,0 +1,10 @@
+.env
+.last_release
+backups/
+nginx/certs/*.key
+nginx/certs/*.crt
+backend/node_modules/
+__pycache__/
+*.pyc
+*.log
+.DS_Store
