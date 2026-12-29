@@ -1,0 +1,29 @@
+groups:
+  - name: rimap-site-alerts
+    rules:
+      - alert: RimapNoNewMeasurements
+        expr: rimap_last_measurement_age_seconds > 600
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "No new measurements on {{ $labels.site }}"
+          description: "No telemetry ingested for over 10 minutes. Check IoT gateways and rimap-backend."
+
+      - alert: RimapGatewayOffline
+        expr: rimap_active_gateways == 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "All IoT gateways offline on {{ $labels.site }}"
+          description: "Zero active gateways reporting to backend. Coordinate with embedded engineers."
+
+      - alert: RimapDatabaseErrors
+        expr: increase(rimap_db_errors_total[5m]) > 3
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "ArangoDB errors detected on {{ $labels.site }}"
+          description: "Backend experienced repeated ArangoDB failures in the last 5 minutes."

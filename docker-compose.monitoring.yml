@@ -1,0 +1,47 @@
+# RIMAP Monitoring Overlay Stack (Prometheus + Grafana + Uptime Kuma)
+# Run with: docker compose -f docker-compose.yml -f docker-compose.monitoring.yml up -d
+
+services:
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    container_name: rimap-prometheus
+    restart: unless-stopped
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./monitoring/alert-rules.yml:/etc/prometheus/alert-rules.yml:ro
+      - rimap_prometheus_data:/prometheus
+    networks:
+      - rimap_net
+
+  grafana:
+    image: grafana/grafana:11.3.0
+    container_name: rimap-grafana
+    restart: unless-stopped
+    ports:
+      - "3001:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:-admin123}
+    volumes:
+      - ./monitoring/grafana-datasource.yml:/etc/grafana/provisioning/datasources/datasource.yml:ro
+      - rimap_grafana_data:/var/lib/grafana
+    networks:
+      - rimap_net
+
+  uptime-kuma:
+    image: louislam/uptime-kuma:1
+    container_name: rimap-uptime-kuma
+    restart: unless-stopped
+    ports:
+      - "3002:3001"
+    volumes:
+      - rimap_uptime_kuma_data:/app/data
+    networks:
+      - rimap_net
+
+volumes:
+  rimap_prometheus_data:
+  rimap_grafana_data:
+  rimap_uptime_kuma_data:
